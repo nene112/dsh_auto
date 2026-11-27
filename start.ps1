@@ -50,7 +50,15 @@ param(
   # Tailscale entry is enabled by default now.
   [switch]$NoTailscale,
   # Leave the server running after this console closes (start.ps1 returns).
-  [switch]$Background
+  [switch]$Background,
+  # Keep the server alive: a detached watchdog restarts it when it exits
+  # (crash, OOM kill, task-manager kill) and re-verifies the tailnet entry.
+  [switch]$Supervise,
+  # Register / remove the logon autostart (supervised) scheduled task.
+  [switch]$InstallTask,
+  [switch]$UninstallTask,
+  # Internal: the detached watchdog body. Not meant to be typed by hand.
+  [switch]$SuperviseLoop
 )
 
 if ($Tailscale -and $NoTailscale) {
@@ -676,6 +684,180 @@ function Wait-DshReady($Proc, [string]$LogPath, [string]$ErrPath) {
   return [pscustomobject]@{ ReadyUrl = $readyUrl; BindError = $bindError }
 }
 
+# --- supervision (Windows has no systemd Restart=always, so build one) ---
+
+function Get-SupervisorRecordPath { return (Join-Path $PSScriptRoot "logs\dsh-supervisor.txt") }
+function Get-SupervisorLogPath { return (Join-Path $PSScriptRoot "logs\dsh-supervisor.log") }
+function Get-SupervisorArgsPath { return (Join-Path $PSScriptRoot "logs\dsh-supervise-args.txt") }
+
+function Write-SupervisorArgs([string]$Value) {
+  $dir = Join-Path $PSScriptRoot "logs"
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  Write-Utf8NoBom (Get-SupervisorArgsPath) ($Value.Trim() + "`r`n")
+}
+
+function Get-SupervisorArgs {
+  # The watchdog must relaunch dsh with the SAME switches (-NoTailscale,
+  # -Port, ...), otherwise a restart quietly changes behaviour.
+  $path = Get-SupervisorArgsPath
+  if (-not (Test-Path -LiteralPath $path)) { return @() }
+  $raw = ([System.IO.File]::ReadAllText($path)).Trim()
+  if (-not $raw) { return @() }
+  return @($raw -split '\s+' | Where-Object { $_ })
+}
+
+function Write-SupervisorLine([string]$Message) {
+  $dir = Join-Path $PSScriptRoot "logs"
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
+  [System.IO.File]::AppendAllText((Get-SupervisorLogPath), $line + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+}
+
+function Get-LiveSupervisor {
+  # One watchdog only: two of them would race to restart dsh on the same port.
+  $path = Get-SupervisorRecordPath
+  if (-not (Test-Path -LiteralPath $path)) { return $null }
+  $text = [System.IO.File]::ReadAllText($path)
+  if ($text -notmatch '(?m)^pid=(\d+)\s*$') { return $null }
+  $supervisorPid = [int]$Matches[1]
+  if ($supervisorPid -le 4) { return $null }
+  $proc = Get-Process -Id $supervisorPid -ErrorAction SilentlyContinue
+  if ($null -eq $proc) { return $null }
+  if ($proc.ProcessName -notin @("powershell", "pwsh")) { return $null }
+  return $supervisorPid
+}
+
+function Invoke-SupervisorLoop([int]$RestartDelay = 5, [int]$MaxDelay = 60) {
+  $selfPath = $PSCommandPath
+  $dir = Join-Path $PSScriptRoot "logs"
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+
+  # The logon task starts one of these at every logon; two watchdogs would race
+  # to restart dsh, so a newcomer stands down when the recorded one is alive.
+  $existing = Get-LiveSupervisor
+  if ($null -ne $existing -and $existing -ne $PID) {
+    Write-SupervisorLine "another supervisor is alive (pid $existing); this one (pid $PID) exits"
+    return
+  }
+
+  Write-Utf8NoBom (Get-SupervisorRecordPath) ("pid=$PID`r`nstarted=$([DateTimeOffset]::Now.ToString('o'))`r`n")
+  Write-SupervisorLine "supervisor up (pid $PID); restart delay ${RestartDelay}s, cap ${MaxDelay}s"
+
+  $delay = $RestartDelay
+  while ($true) {
+    $live = Get-LiveInstance
+    if ($null -ne $live) {
+      Start-Sleep -Seconds $RestartDelay
+      continue
+    }
+
+    $startedAt = Get-Date
+    Write-SupervisorLine "dsh is not running; launching it"
+    $childOut = Join-Path $dir "dsh-supervisor-child.out.log"
+    $childErr = Join-Path $dir "dsh-supervisor-child.err.log"
+    $child = $null
+    $forward = Get-SupervisorArgs
+    try {
+      $childArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $selfPath) + $forward
+      $child = Start-Process -FilePath "powershell.exe" `
+        -ArgumentList $childArgs `
+        -NoNewWindow -PassThru -RedirectStandardOutput $childOut -RedirectStandardError $childErr
+      $child.WaitForExit()
+      $code = $child.ExitCode
+    } catch {
+      Write-SupervisorLine "launch failed: $($_.Exception.Message)"
+      $code = -1
+    }
+
+    $ranSeconds = [int]((Get-Date) - $startedAt).TotalSeconds
+    Write-SupervisorLine "dsh launcher exited (code $code) after ${ranSeconds}s"
+    if (-not (Test-Path -LiteralPath $childErr) -or (Get-Item $childErr).Length -eq 0) {
+      # Nothing to report from stderr; the launcher already logged its own failure.
+    } else {
+      $tail = (Get-Content -LiteralPath $childErr -Tail 5 -ErrorAction SilentlyContinue) -join " | "
+      if ($tail) { Write-SupervisorLine "stderr: $tail" }
+    }
+
+    # Crash loop guard: a launcher that dies in seconds waits progressively
+    # longer instead of spinning on a permanent misconfiguration.
+    if ($ranSeconds -lt 60) { $delay = [Math]::Min($delay * 2, $MaxDelay) }
+    else { $delay = $RestartDelay }
+    Write-SupervisorLine "next attempt in ${delay}s"
+    Start-Sleep -Seconds $delay
+  }
+}
+
+function Start-DetachedSupervisor {
+  $selfPath = $PSCommandPath
+  $proc = Start-Process -FilePath "powershell.exe" `
+    -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $selfPath, "-SuperviseLoop") `
+    -WindowStyle Hidden -PassThru
+  return $proc
+}
+
+function Get-TaskName { return "dsh-harness" }
+
+function Install-LogonTask {
+  # Autostart at logon keeps the watchdog alive across reboots; the watchdog in
+  # turn keeps dsh alive. Verified to work from a NON-elevated shell on this
+  # build, so no Administrator prompt is needed.
+  $selfPath = $PSCommandPath
+  $ps = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+  $task = Get-TaskName
+  $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -SuperviseLoop' -f $selfPath
+
+  Write-Step "Registering logon task '$task' (starts the watchdog at every logon)"
+  if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
+    try {
+      $action = New-ScheduledTaskAction -Execute $ps -Argument $argLine
+      $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+      $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
+      Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings `
+        -Description "DeepSeek Harness watchdog ($selfPath)" -Force | Out-Null
+      Write-Ok "task '$task' registered (Task Scheduler, runs as $env:USERNAME, no elevation needed)"
+      return $true
+    } catch {
+      Write-WarnLine "Register-ScheduledTask failed: $($_.Exception.Message)"
+    }
+  }
+
+  $tr = '"{0}" {1}' -f $ps, $argLine
+  $create = Invoke-Native "schtasks.exe" @("/create", "/f", "/tn", $task, "/tr", $tr, "/sc", "onlogon", "/rl", "limited")
+  if ($create -ne 0) {
+    Write-WarnLine "schtasks exited $create"
+    Write-WarnLine "register it by hand from an elevated prompt if you want reboot survival:"
+    Write-WarnLine "  powershell -ExecutionPolicy Bypass -File `"$selfPath`" -InstallTask"
+    return $false
+  }
+  Write-Ok "task '$task' registered via schtasks"
+  return $true
+}
+
+function Uninstall-LogonTask {
+  $task = Get-TaskName
+  if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {
+    if ($null -eq (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) {
+      Write-Ok "task '$task' is not registered"
+      return
+    }
+    Write-Step "Removing logon task '$task'"
+    try {
+      Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction Stop
+      Write-Ok "task removed (a running watchdog keeps going until you stop it or log off)"
+      return
+    } catch {
+      Write-WarnLine "Unregister-ScheduledTask failed: $($_.Exception.Message)"
+    }
+  }
+  $existing = Invoke-NativeQuiet "schtasks.exe" @("/query", "/tn", $task)
+  if ($existing -ne 0) { Write-Ok "task '$task' is not registered"; return }
+  Write-Step "Removing logon task '$task'"
+  $delete = Invoke-Native "schtasks.exe" @("/delete", "/f", "/tn", $task)
+  if ($delete -eq 0) { Write-Ok "task removed" }
+  else { Write-WarnLine "schtasks /delete exited $delete" }
+}
+
 # --- main ---
 Write-Step "Environment check"
 Write-Ok "Windows $([System.Environment]::OSVersion.Version) / PowerShell $($PSVersionTable.PSVersion) / $(Get-OSArchitectureName)"
@@ -692,6 +874,60 @@ if ($CheckOnly) {
   }
   Write-Step "Check-only run finished (nothing was installed, patched or started)"
   exit 0
+}
+
+# --- supervision ---
+if ($SuperviseLoop) {
+  # Body of the detached watchdog. Never returns; Ctrl+C or killing it ends it.
+  Invoke-SupervisorLoop | Out-Null
+  exit 0
+}
+
+if ($UninstallTask) {
+  Uninstall-LogonTask
+  exit 0
+}
+
+if ($InstallTask) {
+  Assert-NativeDeps
+  $installed = Install-LogonTask
+  if (-not $installed) { exit 1 }
+  $already = Get-LiveSupervisor
+  if ($null -eq $already) {
+    $sup = Start-DetachedSupervisor
+    Write-Ok "watchdog started (pid $($sup.Id)); it restarts dsh whenever it exits"
+  } else {
+    Write-Ok "watchdog already running (pid $already)"
+  }
+  exit 0
+}
+
+if ($Supervise) {
+  Assert-NativeDeps
+  # Persist the switches so every watchdog relaunch behaves like this run.
+  $forwardArgs = @()
+  if ($PSBoundParameters.ContainsKey("Port") -or ($env:DSH_PORT -match "^\d+$")) { $forwardArgs += @("-Port", "$Port") }
+  if ($PSBoundParameters.ContainsKey("TsHttpsPort")) { $forwardArgs += @("-TsHttpsPort", "$TsHttpsPort") }
+  if ($PSBoundParameters.ContainsKey("Mirror") -and $Mirror -ne "auto") { $forwardArgs += @("-Mirror", $Mirror) }
+  if ($NoTailscale) { $forwardArgs += "-NoTailscale" }
+  if ($ForceNode) { $forwardArgs += "-ForceNode" }
+  Write-SupervisorArgs ($forwardArgs -join " ")
+
+  $already = Get-LiveSupervisor
+  if ($null -ne $already) {
+    Write-Ok "watchdog already running (pid $already); it keeps dsh alive"
+  } else {
+    $sup = Start-DetachedSupervisor
+    Write-Ok "watchdog started (pid $($sup.Id)); restarting dsh now"
+    # Give the launcher a moment so the address report below is meaningful.
+    for ($i = 0; $i -lt 90; $i++) {
+      Start-Sleep -Seconds 1
+      if ($null -ne (Get-LiveInstance)) { break }
+    }
+  }
+  Write-Host ("  log : " + (Get-SupervisorLogPath)) -ForegroundColor DarkGray
+  Write-Host ("  stop: powershell -ExecutionPolicy Bypass -File .\start.ps1 -UninstallTask; Stop-Process -Id " + (Get-LiveSupervisor)) -ForegroundColor DarkGray
+  Write-Host ""
 }
 
 # A second double-click must not spawn a second dsh (it would listen on the

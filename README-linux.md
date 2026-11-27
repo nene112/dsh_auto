@@ -74,12 +74,38 @@
 
 **Tailscale 默认就开**：本机装了 Tailscale 时，脚本会建一个 tailnet-only 的 `tailscale serve` HTTPS 入口（dsh 进程本身始终只绑 `127.0.0.1`），启动后打印可以直接发给别的机器的地址。启动末尾还会**自己探一次那个 tailnet 地址**，不是 401/200 就直接报出来，不会把坏掉的地址当成成功打印。
 
-窗口模式和后台模式二选一：
+窗口模式、后台模式、守护模式三选一：
 
 - 不加参数：前台运行，**窗口关掉服务就停**；
-- `-Background`：后台运行，脚本打印地址后退出，**关掉窗口服务继续跑**，停用 `Stop-Process -Id <pid>`。
+- `-Background`：后台运行，脚本打印地址后退出，**关掉窗口服务继续跑**，停用 `Stop-Process -Id <pid>`；
+- `-Supervise`：后台运行 + **看门狗**。dsh 被 `kill`、崩溃、OOM 之后约 5~15 秒自动拉起来，并重新确认 tailnet 入口；日志 `logs\dsh-supervisor.log`。再加 `-InstallTask` 就注册一个登录自启的计划任务，重启电脑后也会自己回来。
 
 再次运行脚本是幂等的：记录里的实例还活着就不起第二个，顺手把丢掉的 tailnet 入口补回去，再把当前可用地址打印一遍。
+
+### 异常退出会自动恢复吗？
+
+Linux 版靠 systemd（`Restart=always` / `RestartSec=5`）。Windows 没有对等物，所以脚本自己带一个看门狗：
+
+| 场景 | 不加参数 | `-Background` | `-Supervise` | `-Supervise -InstallTask` |
+| --- | --- | --- | --- | --- |
+| 关掉控制台窗口 | 停 | 继续 | 继续 | 继续 |
+| dsh 进程崩溃/被杀 | **不会恢复**（入口留成 502） | **不会恢复** | 约 5~15 秒自动恢复 | 自动恢复 |
+| dsh 端口被别的程序抢走 | — | — | 自动换端口并重指入口 | 同左 |
+| 注销 / 重启电脑 | 停 | 停 | 停 | 登录后自动回来 |
+
+看门狗是**独立的后台 PowerShell 进程**，同时只会有一个（`logs\dsh-supervisor.txt` 记 pid）；拉起失败会指数退避（5s→60s 封顶），避免配置错了以后疯狂重启。它会把当前开关（`-Port`、`-NoTailscale` 等）记在 `logs\dsh-supervise-args.txt`，重启时沿用同样的参数，不会悄悄改变行为。
+
+```powershell
+# 想要"崩了自动拉起"：起看门狗
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -Supervise
+
+# 还想要登录自启（注册计划任务 dsh-harness，非管理员即可）
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -InstallTask
+
+# 取消自启 / 摘掉看门狗
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -UninstallTask
+Stop-Process -Id <看门狗 pid>
+```
 
 默认优先使用 `npmmirror.com` 下载 Node，并将 npm 临时指向 `registry.npmmirror.com`；镜像不可用时自动回退官方源。配置只对当前启动生效，不修改用户的全局 npm 设置。
 
@@ -98,6 +124,9 @@ powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 # 后台常驻：脚本退出后服务继续跑（关窗口不掉）
 powershell -ExecutionPolicy Bypass -File .\start.ps1 -Background
+
+# 崩了自动拉起（看门狗）；再加 -InstallTask 就是登录自启
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -Supervise -InstallTask
 
 # 只想本机用：不碰 tailscale serve
 powershell -ExecutionPolicy Bypass -File .\start.ps1 -NoTailscale
@@ -200,7 +229,9 @@ sudo ./start.sh --diagnose
 | 现象 | 原因 / 处理 |
 | --- | --- |
 | 别的 tailnet 机器打不开 | 先看脚本最后那行 `tailnet entry ... ->`：`401` = 入口是通的，问题在地址/浏览器（**漏了 `:8443`**、用了 `https://100.x` 的 IP 形式、或没带 token）；`502` = 入口在但 dsh 没跑（窗口被关了）；`000` 或证书报错 = 用了 IP 地址，或 tailnet 没开 HTTPS 证书 |
-| 关了窗口后别的机器就打不开 | 前台模式（默认）会随窗口退出。用 `-Background` 重启；再次运行 `start.ps1` 也会认出活着的实例并补回丢掉的 tailnet 入口 |
+| 关了窗口后别的机器就打不开 | 前台模式（默认）会随窗口退出。用 `-Background` 或 `-Supervise` 重启 |
+| 进程崩溃后地址变 502、没人管 | 没有看门狗。用 `-Supervise` 起守护（crash 后 5~15 秒自动恢复）；重启电脑要恢复则加 `-InstallTask` |
+| 看门狗日志在哪 | `logs\dsh-supervisor.log`（重启记录 + 退避）；它拉起的 dsh 输出在 `logs\dsh-supervisor-child.out.log` |
 | 页面能开但一片空白、`/api` 403 | 见上一节"页面空白"；Windows 直接重跑 `start.ps1`（它会补 `connection` 信任行并复测），Linux 用 `--diagnose` + `--install-service` |
 | 控制台 `Promise.withResolvers is not a function` 或 `expected property name, got '{'` | **浏览器太旧**（Firefox <121 / Chrome <119 / Safari <17.4）。升级浏览器；脚本无法修补压缩包的语法错误 |
 | 访问只有一行英文 `dsh web authentication required` | 401：正常鉴权，首次要带 `?token=`（见上） |
