@@ -643,6 +643,25 @@ function Get-LiveInstance {
   }
 }
 
+function Get-UrlShortcutPath { return (Join-Path $PSScriptRoot "dsh-url.txt") }
+
+function Set-UrlShortcut([string]$TailnetUrl, [string]$LocalUrl) {
+  # A plain file the user can open instead of reading console output: the token
+  # changes on every real start, so a bookmarked URL goes stale. This file is
+  # rewritten each run and always holds the URL that works right now.
+  $lines = @(
+    "Open this from another machine (same tailnet):",
+    $(if ($TailnetUrl) { $TailnetUrl } else { "(Tailscale entry disabled; loopback only)" }),
+    "",
+    "Open this on this machine:",
+    $LocalUrl,
+    "",
+    "updated=$([DateTimeOffset]::Now.ToString('o'))",
+    "note=The token changes only when dsh restarts; an existing browser cookie keeps working for 30 days."
+  )
+  try { Write-Utf8NoBom (Get-UrlShortcutPath) (($lines -join "`r`n") + "`r`n") } catch { }
+}
+
 function Write-InstanceRecord([int]$ListenPort, [string]$State, [int]$ProcessId, [string]$Url, [string]$TailnetUrl = "") {
   $path = Get-InstanceRecordPath
   $lines = @(
@@ -989,6 +1008,8 @@ if ($null -ne $live -and -not ($explicitPort -and $Port -ne $live.Port)) {
   if ($tailnetVisit) { Write-Host ("  other machines : " + $tailnetVisit) -ForegroundColor Yellow }
   if ($live.Url) { Write-Host ("  this machine   : " + $live.Url) -ForegroundColor Yellow }
   Write-Host ("  restart        : Stop-Process -Id {0}; .\start.ps1" -f $live.ProcessId) -ForegroundColor DarkGray
+  Set-UrlShortcut $tailnetVisit $live.Url
+  Write-Host ("  saved          : " + (Get-UrlShortcutPath)) -ForegroundColor DarkGray
   Write-Host ""
   exit 0
 }
@@ -1172,7 +1193,10 @@ if ($null -eq $readyUrl) {
   $visit = if ($null -ne $token) { "http://127.0.0.1:${Port}/?token=$token" } else { "http://127.0.0.1:${Port}/" }
   $tailnetVisit = if ($serveOk) { "https://$tsAuthority/" } else { "" }
   $recordPath = Write-InstanceRecord $Port "up" $proc.Id $visit $tailnetVisit
+  $shortcutTailnet = if ($serveOk -and $null -ne $token) { "https://$tsAuthority/?token=$token" } elseif ($serveOk) { "https://$tsAuthority/" } else { "" }
+  Set-UrlShortcut $shortcutTailnet $visit
   Write-Host "Recorded: $recordPath" -ForegroundColor DarkGray
+  Write-Host ("Saved   : " + (Get-UrlShortcutPath) + "  (open this file to get the current address)") -ForegroundColor DarkGray
   Write-Host ""
 }
 
