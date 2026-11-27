@@ -5,3 +5,4 @@
 # Markdown and scripts stay text (line-ending normalization is fine).
 *.md text
 *.ps1 text
+*.bat text eol=crlf

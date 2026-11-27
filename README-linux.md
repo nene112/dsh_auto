@@ -6,10 +6,12 @@
 
 | 文件 | 用途 |
 | --- | --- |
+| `start.bat` | Windows 双击入口：绕过执行策略并调用 `start.ps1` |
 | `start.sh` | Linux 一键脚本：环境检查 → 装依赖 → 打补丁 → 配 tailnet → systemd 启动 → 自验证 |
 | `start.ps1` | Windows 一键脚本：检测环境 → 下载私有 Node → 装依赖 → 打补丁 → 启动 |
 | `package.json` / `package-lock.json` | 依赖清单，`npm ci` 用；已锁定 `@deepseek-ai/dsh@0.2.1-rc.3` |
 | `README-linux.md` | 本文件 |
+| `pack.ps1` | 在开发机上打出 `dist/deepseek-harness.zip`，不放进压缩包 |
 
 包里**不含 `node_modules`**：脚本会在服务器上 `npm ci`（Linux 原生模块必须在目标机编译）。
 
@@ -17,7 +19,7 @@
 
 - Windows x64/arm64，或 Linux x86_64/arm64
 - Linux 需要 `curl` 或 `wget` 以及支持 `.tar.xz` 的 `tar`；补丁可使用 Node，无需预装 Python
-- Tailscale 默认不启用；需要 tailnet HTTPS 入口时显式传 `-Tailscale`（Windows）或 `--tailscale`（Linux）
+- Tailscale：Windows 版 `start.ps1` **默认启用** tailnet HTTPS 入口（本机装了 Tailscale 时），加 `-NoTailscale` 关掉；Linux 版仍默认不启用，需要时加 `--tailscale`
 - 只有安装或卸载 systemd 服务需要 root；私有 Node 下载到仓库内，不需要 root
 - **浏览器要求（0.2.x 强制）**：Firefox ≥ **121** / Chrome ≥ **119** / Safari ≥ **17.4**。
   更旧的浏览器会**白屏**，控制台报 `Promise.withResolvers is not a function` 或
@@ -50,9 +52,9 @@
 | --- | --- | --- |
 | `<仓库目录>/node_modules` | 总是 | 不会，只在这个目录里 |
 | `<仓库>/.runtime/node` | 主机没有兼容 Node 时自动下载 | 不会；只对本次脚本及其服务生效，不覆盖系统 Node |
-| `<服务用户 home>/.dsh/profiles/web/cordis.patch.yml` | 有 tailnet 入口时 | 只**追加**一行 `connection`；已存在则跳过 |
+| `<服务用户 home>/.dsh/profiles/web/cordis.patch.yml` | 有 tailnet 入口时（Windows 默认就有） | 只**追加**一行 `connection`；已存在则跳过 |
 | `/etc/systemd/system/<服务名>.service` | 仅 `--install-service` | 文件已存在且不是本脚本写的 → **拒绝**，除非 `--force` |
-| `tailscale serve --https=<端口>` 映射 | 有 tailnet 入口时 | 该端口已被别的服务占用 → **拒绝**，除非 `--force` |
+| `tailscale serve --https=<端口>` 映射 | 有 tailnet 入口时 | 该端口已被别的服务占用 → Linux 拒绝（除非 `--force`）；Windows 自动换下一个空闲端口，绝不覆盖别人的入口 |
 
 不会做的事：**不安装任何全局 npm 包、不添加防火墙规则、不动其他服务、不杀任何进程、不使用 Funnel**。
 
@@ -68,21 +70,46 @@
 
 ## Windows 上手
 
+把 `dist/deepseek-harness.zip` 拷到目标机，解压后双击 `start.bat`。不需要预装 Node。第一次运行会下载私有 Node、按锁文件安装依赖并打补丁，然后启动。
+
+**Tailscale 默认就开**：本机装了 Tailscale 时，脚本会建一个 tailnet-only 的 `tailscale serve` HTTPS 入口（dsh 进程本身始终只绑 `127.0.0.1`），启动后打印可以直接发给别的机器的地址。启动末尾还会**自己探一次那个 tailnet 地址**，不是 401/200 就直接报出来，不会把坏掉的地址当成成功打印。
+
+窗口模式和后台模式二选一：
+
+- 不加参数：前台运行，**窗口关掉服务就停**；
+- `-Background`：后台运行，脚本打印地址后退出，**关掉窗口服务继续跑**，停用 `Stop-Process -Id <pid>`。
+
+再次运行脚本是幂等的：记录里的实例还活着就不起第二个，顺手把丢掉的 tailnet 入口补回去，再把当前可用地址打印一遍。
+
 默认优先使用 `npmmirror.com` 下载 Node，并将 npm 临时指向 `registry.npmmirror.com`；镜像不可用时自动回退官方源。配置只对当前启动生效，不修改用户的全局 npm 设置。
+
+在开发机上重新打包：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\pack.ps1
+```
 
 ```powershell
 # 只检查，不下载、不修改、不启动
 powershell -ExecutionPolicy Bypass -File .\start.ps1 -CheckOnly
 
-# 自动补齐 Node/npm 环境、安装依赖并启动；默认不使用 Tailscale
+# 补齐环境、安装依赖并启动；本机有 Tailscale 就自动开 tailnet 入口
 powershell -ExecutionPolicy Bypass -File .\start.ps1
 
-# 确实需要 tailnet HTTPS 入口时再显式启用
-powershell -ExecutionPolicy Bypass -File .\start.ps1 -Tailscale
+# 后台常驻：脚本退出后服务继续跑（关窗口不掉）
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -Background
+
+# 只想本机用：不碰 tailscale serve
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -NoTailscale
+
+# 换一个 tailnet HTTPS 端口（默认 8443；被别的服务占了会自动往后找）
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -TsHttpsPort 9443
 
 # 强制只用官方源
 powershell -ExecutionPolicy Bypass -File .\start.ps1 -Mirror official
 ```
+
+> `tailscale serve` 的映射是**整个 tailnet 共用**的：`:443` 上如果已经有别的应用，脚本不会去覆盖它，而是换一个空闲端口（默认从 `8443` 起找），并把最终端口写进打印出来的地址。
 
 ## Linux 三步上手
 
@@ -105,12 +132,23 @@ journalctl -u dsh --no-pager | grep 'dsh web:'
 # -> dsh web: http://127.0.0.1:3080/?token=XXXXXXXX
 ```
 
+Windows 版直接看脚本最后打印的两行（并且已经替你把 tailnet 地址探过一次）：
+
+```
+  other machines : https://<节点名>.<tailnet>.ts.net:8443/?token=XXXXXXXX
+  this machine   : http://127.0.0.1:3080/?token=XXXXXXXX
+```
+
+也可以随时重跑一次 `start.ps1`，它会先认出已在运行的实例，再把当前可用地址打印一遍。
+
 首次访问必须带 token，之后 30 天内靠 cookie：
 
 ```
 https://<你的节点名>.<tailnet>.ts.net/?token=XXXXXXXX
 ```
 
+- 端口不一定在 `:443`：`:443` 被别的应用占用时脚本会退到 `8443` 之类，**以脚本打印的地址为准**（漏掉 `:8443` 会落到别的服务上）
+- tailnet 地址必须用**节点名**（`*.ts.net`），不要用 `https://100.x.y.z:...`：证书只签给节点名，IP 形式会报证书错误
 - token **每次启动都会重新生成**，但已发出的 cookie 不受影响（重启后仍免 token）
 - 本机访问同样需要 token（0.2.x 对所有请求都鉴权）
 
@@ -133,7 +171,8 @@ tailscale serve --https=443 off              # 撤掉 tailnet 入口
 
 ## 安全边界
 
-- dsh 始终只绑定 `127.0.0.1`；默认只能在本机访问。显式启用 Tailscale 后，唯一远程入口是 `tailscale serve`（**tailnet only，脚本从不使用 Funnel**）
+- dsh 进程始终只绑定 `127.0.0.1`，所以**不需要**给 dsh 端口开任何防火墙规则；远程入口只有一个 `tailscale serve`（**tailnet only，脚本从不使用 Funnel**）
+- Windows 版默认就把这个入口建好（tailnet 内可见）；只想本机用就加 `-NoTailscale`，任何时刻都可以 `tailscale serve --https=<端口> off` 撤掉
 - 0.2.x 对所有请求鉴权；token + 30 天 cookie
 - 门禁范围 = 整个 tailnet。公网服务器上的 tailnet 成员、以及带 tag 的设备（如 app-connector / exit node）都能访问这个 GUI
 - **不要**给 dsh 端口开公网防火墙规则；脚本也不会开
@@ -160,7 +199,9 @@ sudo ./start.sh --diagnose
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
-| 页面能开但一片空白、`/api` 403 | 见上一节"页面空白"；`--diagnose` 给结论，`--install-service` 重跑自愈 |
+| 别的 tailnet 机器打不开 | 先看脚本最后那行 `tailnet entry ... ->`：`401` = 入口是通的，问题在地址/浏览器（**漏了 `:8443`**、用了 `https://100.x` 的 IP 形式、或没带 token）；`502` = 入口在但 dsh 没跑（窗口被关了）；`000` 或证书报错 = 用了 IP 地址，或 tailnet 没开 HTTPS 证书 |
+| 关了窗口后别的机器就打不开 | 前台模式（默认）会随窗口退出。用 `-Background` 重启；再次运行 `start.ps1` 也会认出活着的实例并补回丢掉的 tailnet 入口 |
+| 页面能开但一片空白、`/api` 403 | 见上一节"页面空白"；Windows 直接重跑 `start.ps1`（它会补 `connection` 信任行并复测），Linux 用 `--diagnose` + `--install-service` |
 | 控制台 `Promise.withResolvers is not a function` 或 `expected property name, got '{'` | **浏览器太旧**（Firefox <121 / Chrome <119 / Safari <17.4）。升级浏览器；脚本无法修补压缩包的语法错误 |
 | 访问只有一行英文 `dsh web authentication required` | 401：正常鉴权，首次要带 `?token=`（见上） |
 | `crypto.randomUUID is not a function` | 用了明文 HTTP 访问。必须走 HTTPS（tailscale serve 的 https 入口） |

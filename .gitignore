@@ -23,3 +23,4 @@ logs/
 dist/
 .runtime/
 dsh-web-token.txt
+dsh-instance.txt

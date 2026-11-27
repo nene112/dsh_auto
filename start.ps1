@@ -9,14 +9,29 @@
   - Prefers China-accessible Node/npm mirrors and falls back to official sources
   - Runs npm ci / npm install when node_modules is missing
   - Re-applies local UI patches after install
-  - Optionally exposes the UI on Tailscale when -Tailscale is passed
+  - Exposes the UI over Tailscale by default when tailscale is installed
+    (tailnet-only HTTPS through `tailscale serve`; the process itself stays on
+    127.0.0.1, so no inbound firewall rule is needed)
+  - Verifies the tailnet URL after start so a broken remote entry is reported,
+    not silently printed as if it worked
   - Prints local + Tailscale URLs with the process token
+
+  Tailscale exposure is ON by default because a launcher that only listens on
+  loopback looks "broken" from every other machine. Pass -NoTailscale to keep
+  the UI local to this machine, or -Background so the server keeps running
+  after this console is closed.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\start.ps1
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\start.ps1 -CheckOnly
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\start.ps1 -NoTailscale
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\start.ps1 -Background
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\start.ps1 -Tailscale
@@ -30,8 +45,20 @@ param(
   [string]$NodePrefix = $(if ($env:DSH_NODE_PREFIX) { $env:DSH_NODE_PREFIX } else { "" }),
   [switch]$CheckOnly,
   [switch]$ForceNode,
-  [switch]$Tailscale
+  [switch]$Tailscale,
+  # Kept for compatibility and to make the intent explicit in scripts; the
+  # Tailscale entry is enabled by default now.
+  [switch]$NoTailscale,
+  # Leave the server running after this console closes (start.ps1 returns).
+  [switch]$Background
 )
+
+if ($Tailscale -and $NoTailscale) {
+  throw "Pass either -Tailscale (default) or -NoTailscale, not both."
+}
+$UseTailscale = -not $NoTailscale
+$RunInBackground = [bool]$Background
+
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -58,6 +85,23 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
 
 function Test-Command([string]$Name) {
   return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Get-OSArchitectureName {
+  # Windows PowerShell 5.1 + StrictMode can throw PropertyNotFoundException on
+  # RuntimeInformation.OSArchitecture even when the process is 64-bit. Prefer
+  # the property, then the process environment, which is always present.
+  try {
+    $value = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($value) { return [string]$value }
+  } catch { }
+  $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+  switch ($arch) {
+    "AMD64" { return "X64" }
+    "ARM64" { return "Arm64" }
+    default { if ($arch) { return [string]$arch } }
+  }
+  return "X64"
 }
 
 function Test-HttpUrl([string]$Url, [int]$TimeoutSeconds = 8) {
@@ -181,10 +225,10 @@ function Test-NodeVersion {
 }
 
 function Install-PrivateNode {
-  $arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+  $arch = switch (Get-OSArchitectureName) {
     "X64" { "x64" }
     "Arm64" { "arm64" }
-    default { throw "No supported Node.js Windows build for $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)" }
+    default { throw "No supported Node.js Windows build for $(Get-OSArchitectureName)" }
   }
   $latestPath = "latest-v$NodeMajorTarget.x"
   $checksumName = "SHASUMS256.txt"
@@ -379,6 +423,141 @@ function Get-TailscaleSelf {
   }
 }
 
+function Get-TailscaleServeConfig {
+  # `tailscale serve status --json` is the only way to see which HTTPS port is
+  # already spent. Never throws: an old/new/absent daemon degrades to $null and
+  # the caller falls back to the plain port checks.
+  try {
+    $raw = ((Get-NativeOutput "tailscale" @("serve", "status", "--json")) -join "`n").Trim()
+    if (-not $raw) { return $null }
+    return ($raw | ConvertFrom-Json)
+  } catch {
+    return $null
+  }
+}
+
+function Get-TailscaleServeMap($Config) {
+  # listen port -> { Authority, Proxy target } for every Web (HTTPS) entry.
+  $map = @{}
+  if ($null -eq $Config) { return $map }
+  $webProp = $Config.PSObject.Properties["Web"]
+  if ($null -eq $webProp -or $null -eq $webProp.Value) { return $map }
+  foreach ($entry in $webProp.Value.PSObject.Properties) {
+    $name = [string]$entry.Name
+    $colon = $name.LastIndexOf(":")
+    if ($colon -lt 1) { continue }
+    $listenPort = 0
+    if (-not [int]::TryParse($name.Substring($colon + 1), [ref]$listenPort)) { continue }
+    $target = $null
+    $handlersProp = $entry.Value.PSObject.Properties["Handlers"]
+    if ($null -ne $handlersProp -and $null -ne $handlersProp.Value) {
+      $rootProp = $handlersProp.Value.PSObject.Properties["/"]
+      if ($null -ne $rootProp -and $null -ne $rootProp.Value) {
+        $proxyProp = $rootProp.Value.PSObject.Properties["Proxy"]
+        if ($null -ne $proxyProp) { $target = [string]$proxyProp.Value }
+      }
+    }
+    $map[$listenPort] = [pscustomobject]@{ Authority = $name; Target = $target }
+  }
+  return $map
+}
+
+function Select-TsHttpsPort([int]$Preferred, [int]$DshPort, $ServeMap) {
+  # A tailnet HTTPS port is a tailnet-wide singleton: binding one that already
+  # serves another app silently steals its URL. So: reuse our own mapping, skip
+  # anything else's, and only then take a free port.
+  $want = "http://127.0.0.1:$DshPort"
+  $candidates = New-Object System.Collections.Generic.List[int]
+  foreach ($candidate in @($Preferred, 8443, 8444, 8445, 8446, 8447, 8448, 8449, 8450, 9443, 443)) {
+    if ($candidate -ge 1 -and $candidate -le 65535 -and -not $candidates.Contains($candidate)) {
+      $candidates.Add($candidate)
+    }
+  }
+  foreach ($candidate in $candidates) {
+    if ($ServeMap.ContainsKey($candidate)) {
+      if ($ServeMap[$candidate].Target -eq $want) {
+        return [pscustomobject]@{ Port = $candidate; Mode = "reuse" }
+      }
+      continue
+    }
+    if (@(Get-PortListenerPids $candidate).Count -eq 0) {
+      return [pscustomobject]@{ Port = $candidate; Mode = "new" }
+    }
+  }
+  throw "No free Tailscale HTTPS port for dsh port $DshPort (tried 8443-8450, 9443, 443). Pass -TsHttpsPort <port>."
+}
+
+function Get-TsAuthority([string]$DnsName, [int]$HttpsPort) {
+  if ($HttpsPort -eq 443) { return $DnsName }
+  return ("{0}:{1}" -f $DnsName, $HttpsPort)
+}
+
+function Ensure-DshTrustRow([string]$Authority) {
+  # tailscale serve forwards the ORIGINAL Host header, so dsh's /api browser
+  # fence answers 403 (a blank UI) unless this tailnet authority is trusted.
+  # --trusted-host covers the process this script launches; the profile row
+  # covers every other launch path (a fleet restart, a hand-run `dsh web`).
+  $homeDir = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE ".dsh" }
+  $patchPath = Join-Path (Join-Path (Join-Path $homeDir "profiles") "web") "cordis.patch.yml"
+  $dir = Split-Path -Parent $patchPath
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  if (-not (Test-Path -LiteralPath $patchPath)) {
+    Write-Utf8NoBom $patchPath "# dsh profile patch layer, written by start.ps1`r`n[]`r`n"
+  }
+  $text = [System.IO.File]::ReadAllText($patchPath)
+  if ($text -match ("(?m)^\s*-\s+" + [regex]::Escape($Authority) + "\s*$")) {
+    Write-Ok "trust row already lists $Authority"
+    return
+  }
+  $nl = "`r`n"
+  $lines = New-Object System.Collections.Generic.List[string]
+  foreach ($line in ($text -split "`r?`n")) { $lines.Add($line) }
+
+  $rowIndex = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Trim() -eq "- id: connection") { $rowIndex = $i; break }
+  }
+  if ($rowIndex -ge 0) {
+    $trustedIndex = -1
+    $indent = "      "
+    $limit = [Math]::Min($lines.Count, $rowIndex + 20)
+    for ($j = $rowIndex + 1; $j -lt $limit; $j++) {
+      if ($lines[$j] -match '^(\s*)trustedHosts\s*:') {
+        $trustedIndex = $j
+        $indent = $Matches[1] + "  "
+        break
+      }
+    }
+    if ($trustedIndex -ge 0) {
+      $lines.Insert($trustedIndex + 1, "$indent- $Authority")
+      Write-Utf8NoBom $patchPath (($lines -join $nl).TrimEnd() + $nl)
+      Write-Ok "added $Authority to the connection trust row"
+      return
+    }
+  }
+
+  # No connection row yet: drop the empty [] placeholder and append one.
+  $kept = New-Object System.Collections.Generic.List[string]
+  foreach ($line in $lines) {
+    if ($line.Trim() -eq "[]") { continue }
+    $kept.Add($line)
+  }
+  foreach ($line in @(
+      "",
+      "# Tailscale entry (added by start.ps1): tailscale serve forwards the",
+      "# original tailnet Host header, so dsh's /api browser-trust fence rejects",
+      "# every request with 403 unless that authority is declared here.",
+      "- id: connection",
+      "  config:",
+      "    trustedHosts:",
+      "      - $Authority"
+    )) {
+    $kept.Add($line)
+  }
+  Write-Utf8NoBom $patchPath (($kept -join $nl).TrimEnd() + $nl)
+  Write-Ok "wrote the connection trust row for $Authority"
+}
+
 function Assert-NativeDeps {
   # npm 11 gates dependency install scripts behind approval ("allow-scripts").
   # node-pty and koffi are native, so a tree installed without those scripts
@@ -394,24 +573,190 @@ function Assert-NativeDeps {
   else { Write-WarnLine "native modules still fail to load; terminal features may be unavailable" }
 }
 
-function Stop-PortListener([int]$ListenPort) {
-  Get-NetTCPConnection -LocalPort $ListenPort -ErrorAction SilentlyContinue |
-    Select-Object -ExpandProperty OwningProcess -Unique |
-    ForEach-Object { if ($_ -and $_ -ne 0) { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }
+function Get-PortListenerPids([int]$ListenPort) {
+  # netstat, not Get-NetTCPConnection: the latter often returns nothing unless
+  # the shell is elevated, which looks like a free port and then EADDRINUSE.
+  $found = New-Object System.Collections.Generic.List[int]
+  $portRe = ":$([regex]::Escape([string]$ListenPort))$"
+  $lines = @(& "$env:SystemRoot\System32\netstat.exe" -ano -p tcp)
+  foreach ($line in $lines) {
+    if ($line -is [System.Management.Automation.ErrorRecord]) { continue }
+    $parts = ([string]$line).Trim() -split '\s+'
+    if ($parts.Count -lt 5 -or $parts[0] -ne 'TCP') { continue }
+    if ($parts[1] -notmatch $portRe) { continue }
+    $procId = 0
+    if (-not [int]::TryParse([string]$parts[$parts.Count - 1], [ref]$procId)) { continue }
+    if ($procId -le 4 -or $procId -eq $PID) { continue }
+    if (-not $found.Contains($procId)) { $found.Add($procId) }
+  }
+  return @($found)
+}
+
+function Get-InstanceRecordPath {
+  return (Join-Path $PSScriptRoot "dsh-instance.txt")
+}
+
+function Read-RememberedPort {
+  $path = Get-InstanceRecordPath
+  if (-not (Test-Path -LiteralPath $path)) { return 0 }
+  $text = [System.IO.File]::ReadAllText($path)
+  if ($text -match '(?m)^port=(\d+)\s*$') {
+    $parsed = [int]$Matches[1]
+    if ($parsed -ge 1 -and $parsed -le 65535) { return $parsed }
+  }
+  return 0
+}
+
+function Get-LiveInstance {
+  # The record file is what a second launch reads: if the pid in it still owns
+  # the recorded port, that instance is the service - starting another copy on
+  # the next port would only split the UI (and re-point the tailnet at a blank).
+  $path = Get-InstanceRecordPath
+  if (-not (Test-Path -LiteralPath $path)) { return $null }
+  $text = [System.IO.File]::ReadAllText($path)
+  if ($text -notmatch '(?m)^state=up\s*$') { return $null }
+  if ($text -notmatch '(?m)^port=(\d+)\s*$') { return $null }
+  $listenPort = [int]$Matches[1]
+  if ($text -notmatch '(?m)^pid=(\d+)\s*$') { return $null }
+  $instancePid = [int]$Matches[1]
+  if ($listenPort -lt 1 -or $instancePid -le 4) { return $null }
+  $proc = Get-Process -Id $instancePid -ErrorAction SilentlyContinue
+  if ($null -eq $proc -or $proc.ProcessName -ne "node") { return $null }
+  if (-not (@(Get-PortListenerPids $listenPort) -contains $instancePid)) { return $null }
+  $url = ""
+  if ($text -match '(?m)^url=(.+?)\s*$') { $url = $Matches[1] }
+  $tailnetUrl = ""
+  if ($text -match '(?m)^tailnet=(.+?)\s*$') { $tailnetUrl = $Matches[1] }
+  return [pscustomobject]@{
+    Port = $listenPort
+    ProcessId = $instancePid
+    Url = $url
+    TailnetUrl = $tailnetUrl
+  }
+}
+
+function Write-InstanceRecord([int]$ListenPort, [string]$State, [int]$ProcessId, [string]$Url, [string]$TailnetUrl = "") {
+  $path = Get-InstanceRecordPath
+  $lines = @(
+    "state=$State",
+    "port=$ListenPort",
+    "pid=$ProcessId",
+    "started=$([DateTimeOffset]::Now.ToString('o'))",
+    "url=$Url"
+  )
+  if ($TailnetUrl) { $lines += "tailnet=$TailnetUrl" }
+  Write-Utf8NoBom $path (($lines -join "`r`n") + "`r`n")
+  return $path
+}
+
+function Find-FreePort([int]$StartPort) {
+  # Never stops the process already listening. The next free port is this run.
+  if ($StartPort -lt 1) { $StartPort = 1 }
+  for ($offset = 0; $offset -lt 100; $offset++) {
+    $candidate = $StartPort + $offset
+    if ($candidate -gt 65535) { break }
+    if (@(Get-PortListenerPids $candidate).Count -eq 0) { return $candidate }
+  }
+  throw "No free TCP port from $StartPort through $([Math]::Min(65535, $StartPort + 99))."
+}
+
+function Wait-DshReady($Proc, [string]$LogPath, [string]$ErrPath) {
+  $readyUrl = $null
+  $bindError = $null
+  for ($i = 0; $i -lt 90; $i++) {
+    Start-Sleep -Seconds 1
+    $errText = ""
+    if (Test-Path -LiteralPath $ErrPath) { $errText = [string](Get-Content -LiteralPath $ErrPath -Raw -ErrorAction SilentlyContinue) }
+    if ($errText -match 'EADDRINUSE') { $bindError = "bind failed"; break }
+    if ($null -ne $Proc -and $Proc.HasExited) { break }
+    $text = ""
+    if (Test-Path -LiteralPath $LogPath) { $text = [string](Get-Content -LiteralPath $LogPath -Raw -ErrorAction SilentlyContinue) }
+    if ($text -match 'dsh web: (\S+)') { $readyUrl = $Matches[1]; break }
+  }
+  return [pscustomobject]@{ ReadyUrl = $readyUrl; BindError = $bindError }
 }
 
 # --- main ---
 Write-Step "Environment check"
-Write-Ok "Windows $([System.Environment]::OSVersion.Version) / PowerShell $($PSVersionTable.PSVersion) / $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+Write-Ok "Windows $([System.Environment]::OSVersion.Version) / PowerShell $($PSVersionTable.PSVersion) / $(Get-OSArchitectureName)"
 Ensure-Node
 Configure-NpmRegistry
 if ($CheckOnly) {
   if (Test-Command npm) { Write-Ok "npm $(Get-NativeLine 'npm' @('-v'))" } else { Write-WarnLine "npm unavailable until Node.js is installed" }
-  if ($Tailscale) { Write-Host "Tailscale requested; it will be checked during a normal run." -ForegroundColor DarkGray }
-  else { Write-Ok "Tailscale disabled by default" }
+  if ($UseTailscale) {
+    $tsProbe = if (Test-Command tailscale) { Get-TailscaleSelf } else { $null }
+    if ($null -ne $tsProbe) { Write-Ok "Tailscale $($tsProbe.DnsName) ($($tsProbe.IPv4)) will be exposed during a normal run" }
+    else { Write-WarnLine "Tailscale is enabled but not usable right now; a normal run falls back to loopback" }
+  } else {
+    Write-Ok "Tailscale disabled (-NoTailscale)"
+  }
   Write-Step "Check-only run finished (nothing was installed, patched or started)"
   exit 0
 }
+
+# A second double-click must not spawn a second dsh (it would listen on the
+# next port while the tailnet entry moved to it, leaving two half-used UIs).
+# An explicit -Port N is a deliberate request for another listener, so it does
+# not take the shortcut.
+$explicitPort = $PSBoundParameters.ContainsKey("Port") -or ($env:DSH_PORT -match "^\d+$")
+$live = Get-LiveInstance
+if ($null -ne $live -and -not ($explicitPort -and $Port -ne $live.Port)) {
+  Write-Ok "dsh is already running on 127.0.0.1:$($live.Port) (pid $($live.ProcessId)); not starting a second copy"
+  $tokenFromRecord = if ($live.Url -match 'token=([^&\s]+)') { $Matches[1] } else { $null }
+  $tailnetVisit = $live.TailnetUrl
+
+  if ($UseTailscale) {
+    $liveTs = Get-TailscaleSelf
+    if ($null -ne $liveTs) {
+      $liveMap = Get-TailscaleServeMap (Get-TailscaleServeConfig)
+      $livePick = Select-TsHttpsPort $TsHttpsPort $live.Port $liveMap
+      $liveServePort = $livePick.Port
+      $liveAuthority = Get-TsAuthority $liveTs.DnsName $liveServePort
+      $liveWant = "http://127.0.0.1:$($live.Port)"
+      $liveMapped = $liveMap.ContainsKey($liveServePort) -and $liveMap[$liveServePort].Target -eq $liveWant
+      if (-not $liveMapped) {
+        Write-Step "Tailnet entry missing or stale; mapping HTTPS :$liveServePort -> $liveWant"
+        $liveServeExit = Invoke-Native "tailscale" @("serve", "--bg", "--https=$liveServePort", "--yes", $liveWant)
+        if ($liveServeExit -ne 0) { Write-WarnLine "tailscale serve exited $liveServeExit; the tailnet URL will NOT work" }
+      }
+      try { Ensure-DshTrustRow $liveTs.DnsName } catch { Write-WarnLine "trust row not written: $($_.Exception.Message)" }
+
+      $liveCode = ([string](& curl.exe -s -o NUL -w "%{http_code}" --max-time 12 "https://$liveAuthority/" 2>$null)).Trim()
+      if ($liveCode -eq "401" -or $liveCode -eq "200") {
+        Write-Ok "tailnet entry answers https://$liveAuthority/ -> $liveCode"
+        $tailnetVisit = "https://$liveAuthority/"
+        if ($null -ne $tokenFromRecord) { $tailnetVisit = "https://$liveAuthority/?token=$tokenFromRecord" }
+      } else {
+        Write-WarnLine "tailnet entry https://$liveAuthority/ -> '$liveCode' (expected 401)"
+        Write-WarnLine "  check: tailscale serve status / tailscale cert $($liveTs.DnsName)"
+      }
+    } else {
+      Write-WarnLine "Tailscale is not usable right now; the running dsh stays loopback-only"
+    }
+  } else {
+    # Honor -NoTailscale for an already-running instance: drop the entry that
+    # points at this dsh (and only that one).
+    if (Test-Command tailscale) {
+      $liveMapOff = Get-TailscaleServeMap (Get-TailscaleServeConfig)
+      $liveWantOff = "http://127.0.0.1:$($live.Port)"
+      foreach ($servePortOff in @($liveMapOff.Keys)) {
+        if ($liveMapOff[$servePortOff].Target -eq $liveWantOff) {
+          Write-Step "Removing the tailnet entry on :$servePortOff (-NoTailscale)"
+          $null = Invoke-Native "tailscale" @("serve", "--https=$servePortOff", "off")
+        }
+      }
+    }
+    $tailnetVisit = ""
+  }
+
+  Write-Host ""
+  if ($tailnetVisit) { Write-Host ("  other machines : " + $tailnetVisit) -ForegroundColor Yellow }
+  if ($live.Url) { Write-Host ("  this machine   : " + $live.Url) -ForegroundColor Yellow }
+  Write-Host ("  restart        : Stop-Process -Id {0}; .\start.ps1" -f $live.ProcessId) -ForegroundColor DarkGray
+  Write-Host ""
+  exit 0
+}
+
 if (-not (Test-Command npm)) { throw "npm not found after Node.js setup." }
 Write-Ok "npm $(Get-NativeLine 'npm' @('-v'))"
 
@@ -419,30 +764,79 @@ $dshJs = Ensure-NpmDeps
 Assert-NativeDeps
 Apply-LanPatches
 
+$startAt = $Port
+if (-not $explicitPort) {
+  $rememberedPort = Read-RememberedPort
+  if ($rememberedPort -gt 0) { $startAt = $rememberedPort }
+}
+$chosenPort = Find-FreePort $startAt
+if ($chosenPort -ne $startAt) {
+  Write-WarnLine "port $startAt is in use; this run will listen on $chosenPort"
+} elseif (-not $explicitPort -and $chosenPort -ne $Port) {
+  Write-Ok "reusing remembered port $chosenPort"
+}
+$Port = $chosenPort
+$recordPath = Write-InstanceRecord $Port "starting" 0 ""
+Write-Ok "port $Port (recorded in $recordPath)"
+
 $trusted = New-Object System.Collections.Generic.List[string]
-$ts = if ($Tailscale) { Get-TailscaleSelf } else { $null }
-if ($Tailscale -and $null -ne $ts) {
+$ts = if ($UseTailscale) { Get-TailscaleSelf } else { $null }
+$tsAuthority = $null
+$publicUrl = $null
+$servePort = 0
+$serveOk = $false
+$serveForPort = 0
+if ($UseTailscale -and $null -ne $ts) {
   Write-Ok "Tailscale $($ts.DnsName) ($($ts.IPv4))"
-  Write-Step "Exposing port $Port on Tailscale HTTPS :$TsHttpsPort (root :443 unchanged)"
-  $serveExit = Invoke-Native "tailscale" @("serve", "--bg", "--https=$TsHttpsPort", "--yes", "$Port")
-  if ($serveExit -ne 0) { Write-WarnLine "tailscale serve exited $serveExit; check 'tailscale serve status'" }
-  foreach ($h in @($ts.DnsName, "$($ts.DnsName):443", "$($ts.DnsName):$TsHttpsPort", $ts.IPv4, "$($ts.IPv4):$Port", "$($ts.IPv4):$TsHttpsPort")) {
-    $trusted.Add($h) | Out-Null
+
+  # `tailscale serve` is a tailnet-wide mapping: :443 may already serve another
+  # app (it does on this machine), so pick a port that is ours or free and never
+  # rewrite somebody else's entry.
+  $serveMap = Get-TailscaleServeMap (Get-TailscaleServeConfig)
+  $pick = Select-TsHttpsPort $TsHttpsPort $Port $serveMap
+  $servePort = $pick.Port
+  if ($servePort -ne $TsHttpsPort) {
+    Write-WarnLine "tailnet HTTPS :$TsHttpsPort already serves another app; using :$servePort for dsh"
   }
-} elseif ($Tailscale) {
-  Write-WarnLine "Tailscale was requested but is unavailable; continuing on 127.0.0.1 only."
+  $tsAuthority = Get-TsAuthority $ts.DnsName $servePort
+  $publicUrl = "https://$tsAuthority/"
+
+  Write-Step "Exposing port $Port on Tailscale HTTPS :$servePort (tailnet only, no Funnel)"
+  $serveExit = Invoke-Native "tailscale" @("serve", "--bg", "--https=$servePort", "--yes", "http://127.0.0.1:$Port")
+  if ($serveExit -eq 0) {
+    $serveOk = $true
+    $serveForPort = $Port
+  } else {
+    Write-WarnLine "tailscale serve exited $serveExit; the tailnet URL will NOT work"
+    Write-WarnLine "enable HTTPS certificates for this tailnet, then re-run: tailscale cert $($ts.DnsName)"
+  }
+
+  # Trust the tailnet authority in the profile as well as on the command line:
+  # the fence sees the forwarded Host header, and any other launch path (fleet
+  # restart, hand-run `dsh web`) must still be admitted.
+  try { Ensure-DshTrustRow $ts.DnsName } catch { Write-WarnLine "trust row not written: $($_.Exception.Message)" }
+
+  foreach ($h in @($ts.DnsName, $tsAuthority, $ts.IPv4, "$($ts.IPv4):$Port", "$($ts.IPv4):$servePort")) {
+    if ($h -and -not $trusted.Contains($h)) { $trusted.Add($h) | Out-Null }
+  }
+} elseif ($UseTailscale) {
+  Write-WarnLine "Tailscale is installed but not usable (not logged in?); continuing on 127.0.0.1 only."
 } else {
-  Write-Ok "Tailscale disabled (pass -Tailscale to enable it)"
+  Write-Ok "Tailscale disabled (-NoTailscale); listening on 127.0.0.1 only"
+  # An entry left over from an earlier run would expose this port anyway.
+  if (Test-Command tailscale) {
+    $staleMap = Get-TailscaleServeMap (Get-TailscaleServeConfig)
+    $staleWant = "http://127.0.0.1:$Port"
+    foreach ($stalePort in @($staleMap.Keys)) {
+      if ($staleMap[$stalePort].Target -eq $staleWant) {
+        Write-WarnLine "removing stale tailnet entry :$stalePort (it pointed at this dsh port)"
+        $null = Invoke-Native "tailscale" @("serve", "--https=$stalePort", "off")
+      }
+    }
+  }
 }
 
 Write-Step "Starting dsh web on 127.0.0.1:$Port"
-Stop-PortListener $Port
-Start-Sleep -Seconds 1
-
-$argsList = @($dshJs, "web", "--no-open", "--port", "$Port")
-foreach ($h in $trusted) {
-  $argsList += @("--trusted-host", $h)
-}
 
 # 0.2.x authenticates every request, loopback included: the process prints
 # "dsh web: <url>?token=<launch token>", a plain visit answers 401, and the
@@ -451,19 +845,56 @@ foreach ($h in $trusted) {
 # print ready-to-paste URLs instead of leaving the user to find that line.
 $logDir = Join-Path $PSScriptRoot "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-$logPath = Join-Path $logDir "dsh-web-$Port.out.log"
-$errPath = Join-Path $logDir "dsh-web-$Port.err.log"
-Remove-Item $logPath, $errPath -ErrorAction SilentlyContinue
-
-$proc = Start-Process -FilePath "node" -ArgumentList $argsList -NoNewWindow -PassThru `
-  -RedirectStandardOutput $logPath -RedirectStandardError $errPath
-
 $readyUrl = $null
-for ($i = 0; $i -lt 90; $i++) {
-  Start-Sleep -Seconds 1
-  if ($proc.HasExited) { break }
-  $text = Get-Content $logPath -Raw -ErrorAction SilentlyContinue
-  if ($text -match 'dsh web: (\S+)') { $readyUrl = $Matches[1]; break }
+$bindError = $null
+$proc = $null
+$logPath = $null
+$errPath = $null
+for ($attempt = 1; $attempt -le 2; $attempt++) {
+  $argsList = @($dshJs, "web", "--no-open", "--port", "$Port")
+  # Advertise the tailnet root so in-app links (and the Fleet "open DSH"
+  # button) hand out an address that other machines can actually reach.
+  if ($publicUrl) { $argsList += @("--public-url", $publicUrl) }
+  foreach ($h in $trusted) { $argsList += @("--trusted-host", $h) }
+  $logPath = Join-Path $logDir "dsh-web-$Port.out.log"
+  $errPath = Join-Path $logDir "dsh-web-$Port.err.log"
+  Remove-Item $logPath, $errPath -ErrorAction SilentlyContinue
+  if ($RunInBackground) {
+    # No -NoNewWindow here on purpose: the child gets its own hidden console,
+    # so closing this window does not take the server down with it.
+    $proc = Start-Process -FilePath "node" -ArgumentList $argsList -PassThru -WindowStyle Hidden `
+      -RedirectStandardOutput $logPath -RedirectStandardError $errPath
+  } else {
+    $proc = Start-Process -FilePath "node" -ArgumentList $argsList -NoNewWindow -PassThru `
+      -RedirectStandardOutput $logPath -RedirectStandardError $errPath
+  }
+  $wait = Wait-DshReady $proc $logPath $errPath
+  $readyUrl = $wait.ReadyUrl
+  $bindError = $wait.BindError
+  if (-not $bindError) { break }
+  # Only the process this run just spawned. The listener that already owns the port stays.
+  if ($null -ne $proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+  if ($attempt -ge 2) { break }
+  $Port = Find-FreePort ($Port + 1)
+  Write-WarnLine "bind raced; switching to $Port"
+  $recordPath = Write-InstanceRecord $Port "starting" 0 "" $publicUrl
+}
+
+if ($bindError) {
+  throw "Port bind failed twice. Not stopping the existing listener. Recorded port file: $recordPath"
+}
+
+# A bind race can move the listener after the tailnet entry was created; a stale
+# entry would keep proxying the old port and answer 502 from other machines.
+if ($serveOk -and $Port -ne $serveForPort) {
+  Write-WarnLine "dsh moved to port $Port; re-pointing tailnet HTTPS :$servePort"
+  $serveExit = Invoke-Native "tailscale" @("serve", "--bg", "--https=$servePort", "--yes", "http://127.0.0.1:$Port")
+  if ($serveExit -eq 0) { $serveForPort = $Port }
+  else { Write-WarnLine "tailscale serve exited $serveExit; the tailnet URL may answer 502" }
+}
+
+if ($bindError) {
+  throw "Port bind failed twice. Not stopping the existing listener. Recorded port file: $recordPath"
 }
 
 if ($null -eq $readyUrl) {
@@ -471,14 +902,29 @@ if ($null -eq $readyUrl) {
   if (Test-Path $errPath) { Get-Content $errPath | Select-Object -Last 15 | ForEach-Object { Write-Host ("    " + $_) -ForegroundColor DarkGray } }
 } else {
   $token = if ($readyUrl -match 'token=([^&\s]+)') { $Matches[1] } else { $null }
-  $probe = & curl.exe -s -o NUL -w "%{http_code}" --max-time 10 "http://127.0.0.1:$Port/" 2>$null
+  $probe = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 10 "http://127.0.0.1:$Port/" 2>$null)
+  $probe = ([string]$probe).Trim()
   Write-Host ""
   Write-Host "dsh is up (pid $($proc.Id)); a token-less visit to / answers $probe (401 = 0.2.x auth is on, 200 = 0.1.x)." -ForegroundColor DarkGray
+
+  if ($serveOk) {
+    # Prove the entry a remote machine would use, not just loopback: the same
+    # URL goes out through tailscaled and back, so 502/000 is a real failure.
+    $tsProbe = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 12 "https://$tsAuthority/" 2>$null)
+    $tsProbe = ([string]$tsProbe).Trim()
+    if ($tsProbe -eq "401" -or $tsProbe -eq "200") {
+      Write-Ok "tailnet entry answers https://$tsAuthority/ -> $tsProbe (reachable from other machines)"
+    } else {
+      Write-WarnLine "tailnet entry https://$tsAuthority/ -> '$tsProbe' (expected 401)"
+      Write-WarnLine "  check: tailscale serve status / tailscale cert $($ts.DnsName)"
+    }
+  }
+
   if ($null -ne $token) {
     Write-Host ""
     Write-Host "FIRST visit from each device must carry the token; afterwards a 30-day cookie carries you." -ForegroundColor Yellow
-    if ($null -ne $ts) {
-      Write-Host ("  other machines : https://$($ts.DnsName):$TsHttpsPort/?token=$token") -ForegroundColor Yellow
+    if ($serveOk) {
+      Write-Host ("  other machines : https://$tsAuthority/?token=$token") -ForegroundColor Yellow
     }
     Write-Host ("  this machine   : http://127.0.0.1:$Port/?token=$token") -ForegroundColor Yellow
     Write-Host ""
@@ -487,9 +933,26 @@ if ($null -eq $readyUrl) {
     Write-Host "No token in the ready line (0.1.x style): open http://127.0.0.1:$Port/ directly." -ForegroundColor DarkGray
   }
   Write-Host "Logs: $logPath" -ForegroundColor DarkGray
+  $visit = if ($null -ne $token) { "http://127.0.0.1:${Port}/?token=$token" } else { "http://127.0.0.1:${Port}/" }
+  $tailnetVisit = if ($serveOk) { "https://$tsAuthority/" } else { "" }
+  $recordPath = Write-InstanceRecord $Port "up" $proc.Id $visit $tailnetVisit
+  Write-Host "Recorded: $recordPath" -ForegroundColor DarkGray
   Write-Host ""
 }
 
-# Foreground wait so Ctrl+C stops the server as before.
-$proc.WaitForExit()
-exit $proc.ExitCode
+if ($RunInBackground) {
+  Write-Host "Running in the background: this window can be closed, the server keeps running." -ForegroundColor Green
+  Write-Host "  stop : Stop-Process -Id $($proc.Id)" -ForegroundColor DarkGray
+  Write-Host "  again: powershell -ExecutionPolicy Bypass -File .\start.ps1" -ForegroundColor DarkGray
+  Write-Host ""
+  exit 0
+}
+
+if ($null -ne $proc) {
+  Write-Host "Keep this window open: closing it stops the server (-Background keeps it running)." -ForegroundColor Yellow
+  Write-Host ""
+  # Foreground wait so Ctrl+C stops the server as before.
+  $proc.WaitForExit()
+  exit $proc.ExitCode
+}
+exit 1
