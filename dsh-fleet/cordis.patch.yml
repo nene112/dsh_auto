@@ -1,0 +1,4 @@
+- insert:
+    - id: fleet
+      name: '@local/dsh-fleet'
+      config: {}

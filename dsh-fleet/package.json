@@ -1,0 +1,39 @@
+{
+  "name": "@local/dsh-fleet",
+  "version": "1.6.0",
+  "private": true,
+  "type": "module",
+  "description": "Bring DSH instances on the same account into one relay-backed fleet: a Fleet page to pick an instance and message its sessions, plus tools, a relay, and self-healing installers.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "provision.js",
+    "cordis.patch.yml",
+    "fleet-hub.mjs",
+    "install.ps1",
+    "doctor.ps1",
+    "install.sh",
+    "doctor.sh",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  }
+}

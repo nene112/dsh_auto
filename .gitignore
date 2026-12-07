@@ -25,3 +25,10 @@ dist/
 dsh-web-token.txt
 dsh-instance.txt
 dsh-url.txt
+
+# Fleet: build output, lab home, large one-off deploy binaries
+dist/
+.dsh-lab/
+*.rar
+.fleet-deploy/caddy.tar.gz
+.fleet-deploy/cloudflared

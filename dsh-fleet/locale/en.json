@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH Fleet",
+    "description": "Connect DSH instances on the same account: list each other's sessions, send a message into an existing session, and read the reply."
+  }
+}

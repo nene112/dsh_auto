@@ -1,0 +1,19 @@
+{
+	admin off
+}
+
+39-107-32-117.sslip.io {
+	bind 172.25.19.148
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+	handle_path /fleet-dl/* {
+		root * /opt/dsh-fleet/public
+		file_server
+	}
+	handle {
+		reverse_proxy 127.0.0.1:8787
+	}
+}
