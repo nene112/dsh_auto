@@ -1,7 +1,7 @@
 #!/bin/bash
 # Upgrade the DSH fleet plugin in place (files only; restart DSH afterwards).
 set -u
-URL="https://39-107-32-117.sslip.io/fleet-dl/dsh-fleet-1.6.0-2.zip"
+URL="https://39-107-32-117.sslip.io/fleet-dl/dsh-fleet-1.7.1.zip"
 TMP=$(mktemp -d)
 cd "$TMP" || exit 1
 echo "downloading..."

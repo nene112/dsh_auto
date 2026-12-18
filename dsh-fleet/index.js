@@ -14,10 +14,10 @@
  * `./fleet.json`), then defaults. That file is what the portable installer
  * writes, so a copied kit needs no YAML editing.
  */
-import { randomUUID } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { createHmac, randomUUID } from 'node:crypto'
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { generateSshKey, installAuthorizedKey, provisionWindows } from './provision.js'
 
@@ -30,6 +30,14 @@ const HUB_PATHS = {
   roster: '/fleet/roster',
   health: '/fleet/health',
 }
+
+// Native Fleet sessions wait synchronously for one remote turn. The old
+// 5-minute client wait and 4-minute peer poll cut off long tool runs (a full
+// 72h SIM takes ~7 minutes). Keep the peer's own timeout below the client's
+// request timeout so the peer can return a useful error first.
+const PROMPT_WAIT_BUSY_SECONDS = 300
+const PROMPT_WAIT_REPLY_SECONDS = 1800
+const PROMPT_WAIT_REQUEST_TIMEOUT_MS = 2400000
 
 /** `$DSH_HOME` when the launcher set it, else the standard `~/.dsh`. */
 function fleetHome() {
@@ -146,6 +154,69 @@ function sendJson(res, status, body) {
     'cache-control': 'no-store',
   })
   res.end(payload)
+}
+
+const ASSET_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.svg': 'image/svg+xml',
+}
+/** Relay bodies are capped at 1 MiB, so a remote image has to stay well below that after base64. */
+const ASSET_MAX_BYTES = 512 * 1024
+const MD_IMAGE = /!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g
+const DIRECT_IMAGE = /^(https?:|data:|blob:|dsh-app:)/i
+
+function isInsideRoot(root, candidate) {
+  const a = process.platform === 'win32' ? root.toLowerCase() : root
+  const b = process.platform === 'win32' ? candidate.toLowerCase() : candidate
+  return b === a || b.startsWith(a.endsWith(sep) ? a : a + sep)
+}
+
+/** HMAC over host/session/path so only URLs minted by the local plugin can pull a remote image. */
+function assetSignature(state, hostId, sessionId, filePath) {
+  return createHmac('sha256', String(state.cfg.token || 'dsh-fleet-asset'))
+    .update(`${hostId}\0${sessionId}\0${filePath}`)
+    .digest('base64url')
+}
+
+function assetUrl(state, hostId, remoteSession, filePath) {
+  const origin = String(state.self.origin || '').replace(/\/+$/, '')
+  if (!origin) return null
+  const query = new URLSearchParams({
+    host: hostId,
+    session: remoteSession,
+    path: filePath,
+    sig: assetSignature(state, hostId, remoteSession, filePath),
+  })
+  return `${origin}/fleet/ui/asset?${query}`
+}
+
+/**
+ * Rewrite remote image paths in a reply to signed URLs served by this instance.
+ * Code fences and inline code are left untouched.
+ */
+function rewriteImageMarkdown(text, state, hostId, remoteSession) {
+  const rewrite = (chunk) => chunk.replace(MD_IMAGE, (match, alt, destination) => {
+    if (DIRECT_IMAGE.test(destination)) return match
+    const filePath = destination.replace(/#.*$/, '')
+    if (!filePath) return match
+    const url = assetUrl(state, hostId, remoteSession, filePath)
+    return url === null ? match : `![${alt}](${url})`
+  })
+  return String(text)
+    .split('```')
+    .map((chunk, index) => {
+      if (index % 2 === 1) return chunk
+      return chunk
+        .split(/(`[^`]*`)/)
+        .map((part, partIndex) => (partIndex % 2 === 1 ? part : rewrite(part)))
+        .join('')
+    })
+    .join('```')
 }
 
 function headerToken(req) {
@@ -336,7 +407,7 @@ async function handleEnvelope(ctx, state, envelope, reply) {
       const requestId = randomUUID()
       // Let a running turn finish first: a queued prompt could otherwise be
       // recorded before that turn's reply and be mistaken for the answer.
-      for (let i = 0; i < 120; i += 1) {
+      for (let i = 0; i < PROMPT_WAIT_BUSY_SECONDS; i += 1) {
         const agent = ctx.get('agents')?.get(sessionId)
         if (!agent || agent.status !== 'running') break
         await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -348,7 +419,7 @@ async function handleEnvelope(ctx, state, envelope, reply) {
       const dbg = (message) => logLine(state, `pw ${sessionId.slice(0, 8)} ${message}`)
       dbg(`admit text=${text.slice(0, 16)}`)
       let reply = ''
-      for (let i = 0; i < 240; i += 1) {
+      for (let i = 0; i < PROMPT_WAIT_REPLY_SECONDS; i += 1) {
         let events = []
         try {
           events = (await sessions.inspect(sessionId, new AbortController().signal)).events
@@ -412,6 +483,35 @@ async function handleEnvelope(ctx, state, envelope, reply) {
         messages.unshift({ role: event.type === 'user/message' ? 'user' : 'assistant', text, seq: event.seq })
       }
       return { sessionId, messages }
+    }
+    case 'file': {
+      const sessionId = String(payload.sessionId ?? '')
+      const requested = String(payload.path ?? '')
+      if (!sessionId || !requested) throw new Error('sessionId and path are required')
+      const inspection = await sessions.inspect(sessionId, new AbortController().signal)
+      const cwd = inspection.meta?.cwd
+      if (!cwd) throw new Error('session has no working directory')
+      let root
+      try {
+        root = realpathSync(cwd)
+      } catch {
+        throw new Error('session working directory is unavailable')
+      }
+      let candidate
+      try {
+        candidate = realpathSync(resolve(root, requested))
+      } catch {
+        throw new Error('file not found')
+      }
+      if (!isInsideRoot(root, candidate)) throw new Error('path is outside the session working directory')
+      const mime = ASSET_MIME[extname(candidate).toLowerCase()]
+      if (!mime) throw new Error('unsupported image type')
+      const info = statSync(candidate)
+      if (!info.isFile()) throw new Error('not a regular file')
+      if (info.size > ASSET_MAX_BYTES) {
+        throw new Error(`image is too large (${info.size} bytes, max ${ASSET_MAX_BYTES})`)
+      }
+      return { mime, bytes: info.size, base64: readFileSync(candidate).toString('base64') }
     }
     case 'status': {
       const sessionId = String(payload.sessionId ?? '')
@@ -921,6 +1021,37 @@ function registerUi(ctx, state) {
     })().catch((error) => sendJson(res, 500, { ok: false, error: errorMessage(error) }))
   })
 
+  // Native Fleet sessions embed remote images as signed URLs minted by the
+  // fleet model adapter. <img> cannot set the UI-key header, so this one route
+  // authenticates with the HMAC in the query instead.
+  register('/fleet/ui/asset', (req, res) => {
+    void (async () => {
+      const url = query(req)
+      const host = resolveHost(state, url.searchParams.get('host'))
+      const sessionId = url.searchParams.get('session') ?? ''
+      const filePath = url.searchParams.get('path') ?? ''
+      const signature = url.searchParams.get('sig') ?? ''
+      if (!host || !sessionId || !filePath) {
+        return sendJson(res, 400, { ok: false, error: 'host, session and path are required' })
+      }
+      if (signature !== assetSignature(state, host.id, sessionId, filePath)) {
+        return sendJson(res, 403, { ok: false, error: 'invalid asset signature' })
+      }
+      const result = await request(state, host.id, 'file', { sessionId, path: filePath }, 30000)
+      if (!result?.ok) return sendJson(res, 404, { ok: false, error: result?.error || 'remote asset unavailable' })
+      const data = Buffer.from(String(result.base64 || ''), 'base64')
+      res.writeHead(200, {
+        'content-type': String(result.mime || 'application/octet-stream'),
+        'content-length': data.length,
+        'cache-control': 'no-store',
+      })
+      res.end(data)
+    })().catch((error) => {
+      if (!res.headersSent) return sendJson(res, 500, { ok: false, error: errorMessage(error) })
+      res.destroy()
+    })
+  })
+
   register('/fleet/ui/keygen', (req, res) => {
     if (!authorize(req, res)) return
     void (async () => {
@@ -1331,7 +1462,7 @@ async function* fleetProxyStream(state, options) {
     if (!text) throw new Error('没有可转发的用户消息')
     // One request carries the whole turn: the target admits the prompt, waits
     // for the exact turn that follows it, and returns that turn's text reply.
-    const sent = await request(state, hostId, 'prompt-wait', { sessionId: remoteSession, text }, 300000)
+    const sent = await request(state, hostId, 'prompt-wait', { sessionId: remoteSession, text }, PROMPT_WAIT_REQUEST_TIMEOUT_MS)
     let reply = ''
     if (sent?.ok) {
       reply = String(sent.reply || '').trim()
@@ -1354,6 +1485,8 @@ async function* fleetProxyStream(state, options) {
       throw new Error(sent?.error || '远端拒绝了这条消息')
     }
     if (!reply) throw new Error('远端没有返回文本回复')
+    // Turn remote image paths into signed local URLs the native chat can load.
+    reply = rewriteImageMarkdown(reply, state, hostId, remoteSession)
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: reply }
     yield { type: 'block-end', index: 0, block: { type: 'text', text: reply } }

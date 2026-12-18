@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-fleet",
-  "version": "1.6.0",
+  "version": "1.7.1",
   "private": true,
   "type": "module",
   "description": "Bring DSH instances on the same account into one relay-backed fleet: a Fleet page to pick an instance and message its sessions, plus tools, a relay, and self-healing installers.",
